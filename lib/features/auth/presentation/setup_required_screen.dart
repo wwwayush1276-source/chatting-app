@@ -70,8 +70,8 @@ class SetupRequiredScreen extends StatelessWidget {
                     ),
                     const SizedBox(height: 16),
                     Text(
-                      '1. Run migrations 0001 through 0010 in chat_app/supabase/migrations/ in Supabase SQL Editor.\n'
-                      '2. Deploy Edge Functions (send-push, delete-account) if using push notifications or account deletion.\n'
+                      '1. Run migrations 0001 through 0011 in chat_app/supabase/migrations/ in Supabase SQL Editor.\n'
+                      '2. Deploy Edge Functions (send-push, delete-account, get-turn-credentials) for push, account deletion, and calls.\n'
                       '3. Enable Email confirmations in Supabase Auth -> Providers -> Email.\n'
                       '4. Add your app redirect URL (http://localhost:* for Web, com.securechat.app://login-callback for Android) in Auth -> URL Configuration.\n'
                       '5. Restart the Flutter app.',

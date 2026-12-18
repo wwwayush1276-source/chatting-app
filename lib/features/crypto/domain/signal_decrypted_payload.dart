@@ -6,6 +6,7 @@ enum SignalPayloadType {
   delete,
   reaction,
   senderKeyDistribution,
+  callSignal,
 }
 
 class SignalDecryptedPayload {
@@ -23,6 +24,7 @@ class SignalDecryptedPayload {
     this.groupId,
     this.distributionBase64,
     this.attachment,
+    this.callSignal,
   });
 
   final SignalPayloadType type;
@@ -38,6 +40,7 @@ class SignalDecryptedPayload {
   final String? groupId;
   final String? distributionBase64;
   final ChatAttachment? attachment;
+  final Map<String, dynamic>? callSignal;
 
   factory SignalDecryptedPayload.fromMap(Map<String, dynamic> map) {
     final typeName = (map['type'] as String?) ?? 'text';
@@ -68,6 +71,11 @@ class SignalDecryptedPayload {
           targetMessageId: map['targetMessageId'] as String?,
           emoji: map['emoji'] as String?,
           reactionAction: (map['action'] as String?) ?? 'add',
+        );
+      case 'call_signal':
+        return SignalDecryptedPayload(
+          type: SignalPayloadType.callSignal,
+          callSignal: map,
         );
       case 'text':
       default:

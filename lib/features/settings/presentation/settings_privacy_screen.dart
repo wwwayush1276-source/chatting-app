@@ -306,6 +306,21 @@ class _SettingsPrivacyScreenState extends State<SettingsPrivacyScreen> {
                                         ),
                                       ),
                             ),
+                            const Divider(height: 1),
+                            SwitchListTile(
+                              title: const Text('Allow Incoming Calls'),
+                              subtitle: const Text(
+                                'Receive end-to-end encrypted audio and video calls',
+                              ),
+                              value: _privacy.allowIncomingCalls,
+                              onChanged: _saving
+                                  ? null
+                                  : (v) => _updatePrivacy(
+                                        _privacy.copyWith(
+                                          allowIncomingCalls: v,
+                                        ),
+                                      ),
+                            ),
                           ],
                         ),
                       ),

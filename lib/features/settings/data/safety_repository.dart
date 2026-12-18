@@ -12,24 +12,28 @@ class PrivacySettings {
     this.showOnlineStatus = true,
     this.sendReadReceipts = true,
     this.showTypingIndicators = true,
+    this.allowIncomingCalls = true,
   });
 
   final bool showLastSeen;
   final bool showOnlineStatus;
   final bool sendReadReceipts;
   final bool showTypingIndicators;
+  final bool allowIncomingCalls;
 
   PrivacySettings copyWith({
     bool? showLastSeen,
     bool? showOnlineStatus,
     bool? sendReadReceipts,
     bool? showTypingIndicators,
+    bool? allowIncomingCalls,
   }) {
     return PrivacySettings(
       showLastSeen: showLastSeen ?? this.showLastSeen,
       showOnlineStatus: showOnlineStatus ?? this.showOnlineStatus,
       sendReadReceipts: sendReadReceipts ?? this.sendReadReceipts,
       showTypingIndicators: showTypingIndicators ?? this.showTypingIndicators,
+      allowIncomingCalls: allowIncomingCalls ?? this.allowIncomingCalls,
     );
   }
 
@@ -39,6 +43,7 @@ class PrivacySettings {
       showOnlineStatus: (map['show_online_status'] as bool?) ?? true,
       sendReadReceipts: (map['send_read_receipts'] as bool?) ?? true,
       showTypingIndicators: (map['show_typing_indicators'] as bool?) ?? true,
+      allowIncomingCalls: (map['allow_incoming_calls'] as bool?) ?? true,
     );
   }
 }
@@ -81,7 +86,7 @@ class SafetyRepository {
       final row = await _client
           .from('profiles')
           .select(
-            'show_last_seen, show_online_status, send_read_receipts, show_typing_indicators',
+            'show_last_seen, show_online_status, send_read_receipts, show_typing_indicators, allow_incoming_calls',
           )
           .eq('id', uid)
           .maybeSingle();
@@ -103,11 +108,12 @@ class SafetyRepository {
             'show_online_status': settings.showOnlineStatus,
             'send_read_receipts': settings.sendReadReceipts,
             'show_typing_indicators': settings.showTypingIndicators,
+            'allow_incoming_calls': settings.allowIncomingCalls,
             if (!settings.showLastSeen) 'last_seen_at': null,
           })
           .eq('id', uid)
           .select(
-            'show_last_seen, show_online_status, send_read_receipts, show_typing_indicators',
+            'show_last_seen, show_online_status, send_read_receipts, show_typing_indicators, allow_incoming_calls',
           )
           .single();
       return PrivacySettings.fromProfileMap(row);

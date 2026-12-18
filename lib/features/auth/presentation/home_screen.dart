@@ -7,6 +7,14 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/errors/app_failure.dart';
 import '../../../core/supabase/supabase_client.dart';
 import '../../../core/theme/theme_controller.dart';
+import '../../calls/data/call_signaling_repository.dart';
+import '../../calls/data/callkit_bridge.dart';
+import '../../calls/data/turn_service.dart';
+import '../../calls/data/webrtc_call_controller.dart';
+import '../../calls/domain/call_record.dart';
+import '../../calls/presentation/active_call_screen.dart';
+import '../../calls/presentation/call_history_screen.dart';
+import '../../calls/presentation/incoming_call_screen.dart';
 import '../../chat/data/message_repository.dart';
 import '../../chat/data/outbox_sync_service.dart';
 import '../../chat/presentation/chat_screen.dart';
@@ -67,10 +75,16 @@ class _HomeScreenState extends State<HomeScreen> {
   late final OutboxSyncService _outboxSyncService;
   late final FcmService _fcmService;
   late final SafetyRepository _safetyRepository;
+  late final KeyVerificationService _keyVerificationService;
+  late final CallSignalingRepository _callSignaling;
+  late final WebRtcCallController _callController;
   StreamSubscription<PushWakeupEvent>? _pushSub;
   StreamSubscription<Set<String>>? _presenceSub;
   StreamSubscription<String>? _outboxFlushSub;
+  StreamSubscription<CallKitActionEvent>? _callKitSub;
   RealtimeChannel? _inboxChannel;
+  RealtimeChannel? _callsInboxChannel;
+  bool _incomingCallRouteOpen = false;
   PushRegistrationStatus _pushStatus = PushRegistrationStatus.notConfigured;
   late Future<UserProfile?> _profileFuture;
   late Future<DeviceKeyStatus> _deviceKeysFuture;
@@ -103,11 +117,12 @@ class _HomeScreenState extends State<HomeScreen> {
     _profileRepository =
         widget.profileRepository ?? ProfileRepository(client);
     _deviceKeyService = widget.deviceKeyService ?? DeviceKeyService(client);
+    _keyVerificationService = KeyVerificationService(client);
     _conversationRepository = ConversationRepository(client);
     _messageRepository = MessageRepository(
       client,
       deviceKeyService: _deviceKeyService,
-      keyVerificationService: KeyVerificationService(client),
+      keyVerificationService: _keyVerificationService,
     )..refreshPrivacyFlags();
     _presenceRepository = PresenceRepository(client)..start();
     _outboxSyncService = OutboxSyncService(
@@ -118,6 +133,15 @@ class _HomeScreenState extends State<HomeScreen> {
       messageRepository: _messageRepository,
     );
     _safetyRepository = SafetyRepository(client);
+    _callSignaling = CallSignalingRepository(
+      client,
+      deviceKeyService: _deviceKeyService,
+      keyVerificationService: _keyVerificationService,
+    );
+    _callController = WebRtcCallController(
+      signalingRepository: _callSignaling,
+      turnService: TurnService(client),
+    );
 
     _onlineUserIds = _presenceRepository.onlineUserIds;
     _presenceSub = _presenceRepository.onlineUserIdsStream.listen((ids) {
@@ -130,6 +154,10 @@ class _HomeScreenState extends State<HomeScreen> {
     );
     _pushSub = _fcmService.wakeupStream.listen((event) {
       if (!mounted) return;
+      if (event.eventType == 'incoming_call' && event.callId != null) {
+        unawaited(_handleIncomingCallById(event.callId!));
+        return;
+      }
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
@@ -141,6 +169,19 @@ class _HomeScreenState extends State<HomeScreen> {
       );
       _refreshConversations(sync: true);
     });
+    _callKitSub = CallKitBridge.events.listen((event) async {
+      if (!mounted) return;
+      switch (event.kind) {
+        case CallKitActionKind.accept:
+          await _handleIncomingCallById(event.callId, autoAccept: true);
+        case CallKitActionKind.decline:
+          await _callController.declineIncomingCall();
+        case CallKitActionKind.ended:
+          await _callController.endCall();
+        case CallKitActionKind.timeout:
+          break;
+      }
+    });
     _profileFuture = widget.authRepository.fetchOwnProfile();
     _deviceKeysFuture = _initKeysAndPush();
   }
@@ -149,6 +190,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final status = await _deviceKeyService.ensureDeviceKeysRegistered();
     // Keys are ready, so the inbox can be decrypted and the chat stats loaded.
     _subscribeInbox();
+    _subscribeCallsInbox();
     unawaited(_refreshConversations(sync: true));
     final pushStatus = await _fcmService.initializeForDevice(status.deviceUuid);
     if (mounted) {
@@ -162,11 +204,18 @@ class _HomeScreenState extends State<HomeScreen> {
     _pushSub?.cancel();
     _presenceSub?.cancel();
     _outboxFlushSub?.cancel();
+    _callKitSub?.cancel();
     final channel = _inboxChannel;
     _inboxChannel = null;
     if (channel != null) {
       _messageRepository.unsubscribeChannel(channel);
     }
+    final callsCh = _callsInboxChannel;
+    _callsInboxChannel = null;
+    if (callsCh != null) {
+      _callSignaling.unsubscribeChannel(callsCh);
+    }
+    _callController.dispose();
     _fcmService.dispose();
     _outboxSyncService.stop();
     _outboxSyncService.dispose();
@@ -184,6 +233,78 @@ class _HomeScreenState extends State<HomeScreen> {
     _inboxChannel = _messageRepository.subscribeToInbox(
       onIncomingEnvelope: () => _refreshConversations(sync: true),
     );
+  }
+
+  void _subscribeCallsInbox() {
+    if (_callsInboxChannel != null || !mounted) return;
+    _callsInboxChannel = _callSignaling.subscribeToIncomingCalls(
+      onCallEvent: _onIncomingCallEvent,
+    );
+  }
+
+  Future<void> _handleIncomingCallById(
+    String callId, {
+    bool autoAccept = false,
+  }) async {
+    try {
+      final call = await _callSignaling.fetchCall(callId);
+      if (call != null) {
+        await _onIncomingCallEvent(call, autoAccept: autoAccept);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _onIncomingCallEvent(
+    CallRecord call, {
+    bool autoAccept = false,
+  }) async {
+    if (!mounted) return;
+    try {
+      final row = await SupabaseBootstrap.client
+          .from('profiles')
+          .select()
+          .eq('id', call.callerId)
+          .maybeSingle();
+      if (row == null || !mounted) return;
+      final caller = UserProfile.fromMap(row);
+      await _callController.handleIncomingCallRecord(
+        call: call,
+        caller: caller,
+      );
+      if (!mounted) return;
+      if (_callController.activeCall?.id == call.id &&
+          _callController.phase == CallPhase.incoming) {
+        if (autoAccept) {
+          await _callController.acceptIncomingCall();
+          if (!mounted || _incomingCallRouteOpen) return;
+          _incomingCallRouteOpen = true;
+          await Navigator.of(context).push<void>(
+            MaterialPageRoute(
+              builder: (_) => ActiveCallScreen(
+                controller: _callController,
+                profileRepository: _profileRepository,
+                keyVerificationService: _keyVerificationService,
+              ),
+            ),
+          );
+          _incomingCallRouteOpen = false;
+        } else if (!_incomingCallRouteOpen) {
+          _incomingCallRouteOpen = true;
+          await Navigator.of(context).push<void>(
+            MaterialPageRoute(
+              builder: (_) => IncomingCallScreen(
+                controller: _callController,
+                profileRepository: _profileRepository,
+                keyVerificationService: _keyVerificationService,
+              ),
+            ),
+          );
+          _incomingCallRouteOpen = false;
+        }
+      }
+    } catch (e) {
+      debugPrint('Incoming call dispatch error: $e');
+    }
   }
 
   Future<void> _unsubscribeInbox() async {
@@ -373,6 +494,38 @@ class _HomeScreenState extends State<HomeScreen> {
         conversationRepository: _conversationRepository,
         presenceRepository: _presenceRepository,
         outboxSyncService: _outboxSyncService,
+        callController: _callController,
+        callSignalingRepository: _callSignaling,
+      ),
+    );
+  }
+
+  void _openCallHistory() {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => CallHistoryScreen(
+          signalingRepository: _callSignaling,
+          profileRepository: _profileRepository,
+          onCallBack: (convId, peer, type) async {
+            if (_callController.isBusy) return;
+            unawaited(
+              _callController.startOutgoingCall(
+                conversationId: convId,
+                peer: peer,
+                type: type,
+              ),
+            );
+            await Navigator.of(context).push<void>(
+              MaterialPageRoute(
+                builder: (_) => ActiveCallScreen(
+                  controller: _callController,
+                  profileRepository: _profileRepository,
+                  keyVerificationService: _keyVerificationService,
+                ),
+              ),
+            );
+          },
+        ),
       ),
     );
   }
@@ -884,6 +1037,11 @@ class _HomeScreenState extends State<HomeScreen> {
           onPressed: _openNewGroup,
           icon: const Icon(Icons.group_add_outlined),
           label: const Text('New Group'),
+        ),
+        OutlinedButton.icon(
+          onPressed: _openCallHistory,
+          icon: const Icon(Icons.call_outlined),
+          label: const Text('Calls'),
         ),
         OutlinedButton.icon(
           onPressed: _openSettingsPrivacy,

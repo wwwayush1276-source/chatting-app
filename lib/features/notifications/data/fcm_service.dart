@@ -25,11 +25,17 @@ class PushWakeupEvent {
   const PushWakeupEvent({
     required this.conversationId,
     required this.messageId,
+    this.eventType = 'new_encrypted_message',
+    this.callId,
+    this.callType,
     this.decryptedPreview,
   });
 
   final String conversationId;
   final String messageId;
+  final String eventType;
+  final String? callId;
+  final String? callType;
   final String? decryptedPreview;
 }
 
@@ -105,9 +111,27 @@ class FcmService {
 
       await _foregroundSub?.cancel();
       _foregroundSub = FirebaseMessaging.onMessage.listen((msg) async {
+        final type = (msg.data['type'] as String?) ?? 'new_encrypted_message';
         final convId = msg.data['conversation_id'] as String?;
         final msgId = msg.data['message_id'] as String?;
+        final callId = msg.data['call_id'] as String?;
+        final callType = msg.data['call_type'] as String?;
         if (convId == null || convId.isEmpty) return;
+
+        if (type == 'incoming_call') {
+          if (!_wakeupController.isClosed) {
+            _wakeupController.add(
+              PushWakeupEvent(
+                conversationId: convId,
+                messageId: msgId ?? '',
+                eventType: type,
+                callId: callId,
+                callType: callType,
+              ),
+            );
+          }
+          return;
+        }
 
         String? preview;
         final repo = messageRepository;
@@ -124,6 +148,7 @@ class FcmService {
             PushWakeupEvent(
               conversationId: convId,
               messageId: msgId ?? '',
+              eventType: type,
               decryptedPreview: preview,
             ),
           );

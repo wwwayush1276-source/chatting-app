@@ -12,6 +12,7 @@ class UserProfile {
     this.showOnlineStatus = true,
     this.sendReadReceipts = true,
     this.showTypingIndicators = true,
+    this.allowIncomingCalls = true,
   });
 
   final String id;
@@ -26,6 +27,7 @@ class UserProfile {
   final bool showOnlineStatus;
   final bool sendReadReceipts;
   final bool showTypingIndicators;
+  final bool allowIncomingCalls;
 
   UserProfile copyWith({
     String? username,
@@ -39,6 +41,7 @@ class UserProfile {
     bool? showOnlineStatus,
     bool? sendReadReceipts,
     bool? showTypingIndicators,
+    bool? allowIncomingCalls,
   }) {
     return UserProfile(
       id: id,
@@ -53,6 +56,7 @@ class UserProfile {
       showOnlineStatus: showOnlineStatus ?? this.showOnlineStatus,
       sendReadReceipts: sendReadReceipts ?? this.sendReadReceipts,
       showTypingIndicators: showTypingIndicators ?? this.showTypingIndicators,
+      allowIncomingCalls: allowIncomingCalls ?? this.allowIncomingCalls,
     );
   }
 
@@ -74,6 +78,7 @@ class UserProfile {
       showOnlineStatus: (map['show_online_status'] as bool?) ?? true,
       sendReadReceipts: (map['send_read_receipts'] as bool?) ?? true,
       showTypingIndicators: (map['show_typing_indicators'] as bool?) ?? true,
+      allowIncomingCalls: (map['allow_incoming_calls'] as bool?) ?? true,
     );
   }
 }

@@ -1183,6 +1183,8 @@ class MessageRepository {
           );
         }
         return await cache.loadMessages(record.conversationId);
+      case SignalPayloadType.callSignal:
+        return await cache.loadMessages(record.conversationId);
     }
   }
 

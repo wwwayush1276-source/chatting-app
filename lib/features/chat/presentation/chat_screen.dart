@@ -8,6 +8,11 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/errors/app_failure.dart';
 import '../../../core/supabase/supabase_client.dart';
 import '../../../core/utils/time_format.dart';
+import '../../calls/data/call_signaling_repository.dart';
+import '../../calls/data/turn_service.dart';
+import '../../calls/data/webrtc_call_controller.dart';
+import '../../calls/domain/call_record.dart';
+import '../../calls/presentation/active_call_screen.dart';
 import '../../conversations/data/conversation_repository.dart';
 import '../../conversations/domain/conversation_summary.dart';
 import '../../conversations/presentation/group_avatar.dart';
@@ -37,6 +42,8 @@ class ChatScreen extends StatefulWidget {
     this.outboxSyncService,
     this.safetyRepository,
     this.keyVerificationService,
+    this.callController,
+    this.callSignalingRepository,
   });
 
   final ConversationSummary conversation;
@@ -48,6 +55,8 @@ class ChatScreen extends StatefulWidget {
   final OutboxSyncService? outboxSyncService;
   final SafetyRepository? safetyRepository;
   final KeyVerificationService? keyVerificationService;
+  final WebRtcCallController? callController;
+  final CallSignalingRepository? callSignalingRepository;
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
@@ -62,6 +71,10 @@ class _ChatScreenState extends State<ChatScreen> {
   EncryptedMediaRepository? _resolvedMediaRepo;
   SafetyRepository? _resolvedSafetyRepo;
   KeyVerificationService? _resolvedKeyVerification;
+  CallSignalingRepository? _resolvedCallSignaling;
+  WebRtcCallController? _resolvedCallController;
+  bool _ownsCallController = false;
+  List<CallRecord> _callRecords = const [];
   BlockStatus _blockStatus = const BlockStatus(
     iBlockedPeer: false,
     peerBlockedMe: false,
@@ -108,6 +121,22 @@ class _ChatScreenState extends State<ChatScreen> {
         (SupabaseBootstrap.isInitialized
             ? KeyVerificationService(SupabaseBootstrap.client)
             : null);
+    _resolvedCallSignaling = widget.callSignalingRepository ??
+        (SupabaseBootstrap.isInitialized
+            ? CallSignalingRepository(
+                SupabaseBootstrap.client,
+                keyVerificationService: _resolvedKeyVerification,
+              )
+            : null);
+    if (widget.callController != null) {
+      _resolvedCallController = widget.callController;
+    } else if (_resolvedCallSignaling != null && SupabaseBootstrap.isInitialized) {
+      _resolvedCallController = WebRtcCallController(
+        signalingRepository: _resolvedCallSignaling!,
+        turnService: TurnService(SupabaseBootstrap.client),
+      );
+      _ownsCallController = true;
+    }
     _outboxSub = widget.outboxSyncService?.conversationFlushedStream.listen(
       (convId) async {
         if (convId != _conversation.conversationId || !mounted) return;
@@ -123,7 +152,53 @@ class _ChatScreenState extends State<ChatScreen> {
     _initPresence();
     _initGroupMembers();
     _initSafetyAndBlock();
+    _loadCallRecords();
     _initChat();
+  }
+
+  Future<void> _loadCallRecords() async {
+    final repo = _resolvedCallSignaling;
+    if (_conversation.isGroup || repo == null) return;
+    final calls = await repo.listCallsForConversation(_conversation.conversationId);
+    if (mounted) {
+      setState(() => _callRecords = calls);
+    }
+  }
+
+  Future<void> _startCall(CallType type) async {
+    final peer = _conversation.peerProfile;
+    final ctrl = _resolvedCallController;
+    if (_conversation.isGroup || peer == null || ctrl == null) return;
+    if (_blockStatus.isEitherBlocked) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Cannot call a blocked user.')),
+      );
+      return;
+    }
+    if (ctrl.isBusy) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('You are already in a call.')),
+      );
+      return;
+    }
+
+    unawaited(
+      ctrl.startOutgoingCall(
+        conversationId: _conversation.conversationId,
+        peer: peer,
+        type: type,
+      ),
+    );
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => ActiveCallScreen(
+          controller: ctrl,
+          profileRepository: widget.profileRepository,
+          keyVerificationService: _resolvedKeyVerification,
+        ),
+      ),
+    );
+    await _loadCallRecords();
   }
 
   Future<void> _initSafetyAndBlock() async {
@@ -367,6 +442,9 @@ class _ChatScreenState extends State<ChatScreen> {
     if (channel != null) {
       widget.messageRepository.sendTypingSignal(channel, false);
       widget.messageRepository.unsubscribeChannel(channel);
+    }
+    if (_ownsCallController) {
+      _resolvedCallController?.dispose();
     }
     _textController.dispose();
     _searchController.dispose();
@@ -1136,6 +1214,21 @@ class _ChatScreenState extends State<ChatScreen> {
           ],
         ),
         actions: [
+          if (!_conversation.isGroup &&
+              peer != null &&
+              !_blockStatus.isEitherBlocked &&
+              _resolvedCallController != null) ...[
+            IconButton(
+              tooltip: 'Audio call',
+              onPressed: () => _startCall(CallType.audio),
+              icon: const Icon(Icons.call_outlined),
+            ),
+            IconButton(
+              tooltip: 'Video call',
+              onPressed: () => _startCall(CallType.video),
+              icon: const Icon(Icons.videocam_outlined),
+            ),
+          ],
           if (_conversation.isGroup && widget.conversationRepository != null)
             IconButton(
               tooltip: 'Group info & members',
@@ -1292,7 +1385,7 @@ class _ChatScreenState extends State<ChatScreen> {
             Expanded(
               child: _loading
                   ? const Center(child: CircularProgressIndicator())
-                  : _messages.isEmpty
+                  : (_messages.isEmpty && _callRecords.isEmpty)
                       ? Center(
                           child: Padding(
                             padding: const EdgeInsets.all(24),
@@ -1305,24 +1398,87 @@ class _ChatScreenState extends State<ChatScreen> {
                             ),
                           ),
                         )
-                      : ListView.builder(
-                          controller: _scrollController,
-                          padding: const EdgeInsets.symmetric(vertical: 12),
-                          itemCount: _messages.length,
-                          itemBuilder: (context, index) {
-                            final msg = _messages[index];
-                            return MessageBubble(
-                              message: msg,
-                              currentUserId: currentUid,
-                              mediaRepository: _resolvedMediaRepo,
-                              senderName: _conversation.isGroup
-                                  ? _memberNamesByUserId[msg.senderId]
-                                  : null,
-                              peerDisplayName: peer?.displayName,
-                              isSearchHighlighted: index == highlightedMsgIdx,
-                              onLongPressOrMenu: () => _showMessageActions(msg),
-                              onTapReaction: (emoji) =>
-                                  _toggleReaction(msg, emoji),
+                      : Builder(
+                          builder: (context) {
+                            final timeline = _buildTimelineItems();
+                            return ListView.builder(
+                              controller: _scrollController,
+                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              itemCount: timeline.length,
+                              itemBuilder: (context, index) {
+                                final item = timeline[index];
+                                if (item.call != null) {
+                                  final call = item.call!;
+                                  final label = call.systemMessageText(
+                                    myUserId: currentUid,
+                                  );
+                                  return Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 6,
+                                      horizontal: 16,
+                                    ),
+                                    child: Center(
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 12,
+                                          vertical: 6,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: theme.colorScheme
+                                              .surfaceContainerHighest,
+                                          borderRadius:
+                                              BorderRadius.circular(16),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Icon(
+                                              call.type == CallType.video
+                                                  ? Icons.videocam_outlined
+                                                  : Icons.call_outlined,
+                                              size: 14,
+                                              color: (call.status ==
+                                                          CallStatus.missed ||
+                                                      call.status ==
+                                                          CallStatus.declined ||
+                                                      call.status ==
+                                                          CallStatus.failed)
+                                                  ? theme.colorScheme.error
+                                                  : theme.colorScheme.primary,
+                                            ),
+                                            const SizedBox(width: 6),
+                                            Text(
+                                              '$label • ${formatClockTime(call.startedAt)}',
+                                              style: theme.textTheme.labelSmall
+                                                  ?.copyWith(
+                                                color: theme.colorScheme
+                                                    .onSurfaceVariant,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                }
+                                final msg = item.message!;
+                                final msgIndex = item.messageIndex!;
+                                return MessageBubble(
+                                  message: msg,
+                                  currentUserId: currentUid,
+                                  mediaRepository: _resolvedMediaRepo,
+                                  senderName: _conversation.isGroup
+                                      ? _memberNamesByUserId[msg.senderId]
+                                      : null,
+                                  peerDisplayName: peer?.displayName,
+                                  isSearchHighlighted:
+                                      msgIndex == highlightedMsgIdx,
+                                  onLongPressOrMenu: () =>
+                                      _showMessageActions(msg),
+                                  onTapReaction: (emoji) =>
+                                      _toggleReaction(msg, emoji),
+                                );
+                              },
                             );
                           },
                         ),
@@ -1477,4 +1633,36 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
     );
   }
+
+  List<_TimelineEntry> _buildTimelineItems() {
+    final entries = <_TimelineEntry>[
+      for (var i = 0; i < _messages.length; i++)
+        _TimelineEntry(
+          timestamp: _messages[i].createdAt,
+          message: _messages[i],
+          messageIndex: i,
+        ),
+      for (final call in _callRecords)
+        _TimelineEntry(
+          timestamp: call.startedAt,
+          call: call,
+        ),
+    ];
+    entries.sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    return entries;
+  }
+}
+
+class _TimelineEntry {
+  const _TimelineEntry({
+    required this.timestamp,
+    this.message,
+    this.messageIndex,
+    this.call,
+  });
+
+  final DateTime timestamp;
+  final DecryptedMessage? message;
+  final int? messageIndex;
+  final CallRecord? call;
 }

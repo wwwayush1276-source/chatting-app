@@ -471,7 +471,16 @@ void main() {
     await tester.pumpAndSettle();
     expect(safetyRepo.privacy.sendReadReceipts, isFalse);
 
+    await tester.scrollUntilVisible(find.text('Allow Incoming Calls'), 150);
+    await tester.ensureVisible(find.text('Allow Incoming Calls'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Allow Incoming Calls'));
+    await tester.pumpAndSettle();
+    expect(safetyRepo.privacy.allowIncomingCalls, isFalse);
+
     await tester.scrollUntilVisible(find.text('Unblock'), 200);
+    await tester.ensureVisible(find.text('Unblock'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Unblock'));
     await tester.pumpAndSettle();
     expect(safetyRepo.blocked, isEmpty);

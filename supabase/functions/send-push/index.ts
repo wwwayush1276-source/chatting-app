@@ -21,6 +21,15 @@ interface CiphertextInsertRecord {
   recipient_device_uuid: string;
 }
 
+interface CallInsertRecord {
+  id: string;
+  conversation_id: string;
+  caller_id: string;
+  callee_id: string;
+  type: string;
+  status: string;
+}
+
 function base64UrlEncode(data: Uint8Array): string {
   let binary = '';
   for (let i = 0; i < data.length; i++) {
@@ -138,7 +147,116 @@ Deno.serve(async (req: Request) => {
   }
 
   const body = await req.json();
-  const record: CiphertextInsertRecord | undefined = body?.record ?? body;
+  const tableName: string | undefined = body?.table;
+  const rawRecord = body?.record ?? body;
+
+  // Dispatch zero-plaintext incoming call wake-ups when a `calls` row is inserted.
+  if (
+    tableName === 'calls' ||
+    (rawRecord?.caller_id && rawRecord?.callee_id && rawRecord?.type && !rawRecord?.message_id)
+  ) {
+    const callRec = rawRecord as CallInsertRecord;
+    if (callRec.status !== 'ringing' || callRec.caller_id === callRec.callee_id) {
+      return new Response(JSON.stringify({ skipped: 'not_ringing' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    const admin = createClient(supabaseUrl, serviceRoleKey);
+    const { data: member } = await admin
+      .from('conversation_members')
+      .select('user_id')
+      .eq('conversation_id', callRec.conversation_id)
+      .eq('user_id', callRec.callee_id)
+      .maybeSingle();
+
+    if (!member) {
+      return new Response(JSON.stringify({ skipped: 'not_a_member' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    const { data: devices } = await admin
+      .from('devices')
+      .select('id')
+      .eq('user_id', callRec.callee_id)
+      .is('revoked_at', null);
+
+    const deviceIds = (devices ?? []).map((d) => d.id as string);
+    if (deviceIds.length === 0) {
+      return new Response(JSON.stringify({ skipped: 'no_active_devices' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    const { data: tokens } = await admin
+      .from('device_push_tokens')
+      .select('device_uuid, fcm_token')
+      .in('device_uuid', deviceIds);
+
+    if (!tokens || tokens.length === 0) {
+      return new Response(JSON.stringify({ skipped: 'no_fcm_tokens' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    const accessToken = await getFcmAccessToken(fcmClientEmail, fcmPrivateKey);
+    let sentCount = 0;
+
+    for (const row of tokens) {
+      const fcmResp = await fetch(
+        `https://fcm.googleapis.com/v1/projects/${fcmProjectId}/messages:send`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            message: {
+              token: row.fcm_token,
+              data: {
+                type: 'incoming_call',
+                call_id: callRec.id,
+                conversation_id: callRec.conversation_id,
+                call_type: callRec.type,
+              },
+              android: {
+                priority: 'high',
+                ttl: '45s',
+              },
+              webpush: {
+                headers: {
+                  Urgency: 'high',
+                  TTL: '45',
+                },
+              },
+            },
+          }),
+        },
+      );
+
+      if (fcmResp.status === 404 || fcmResp.status === 410) {
+        await admin
+          .from('device_push_tokens')
+          .delete()
+          .eq('device_uuid', row.device_uuid);
+      } else if (fcmResp.ok) {
+        sentCount++;
+      }
+    }
+
+    return new Response(JSON.stringify({ sentCount }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  const record: CiphertextInsertRecord | undefined = rawRecord;
 
   if (
     !record?.recipient_device_uuid ||
