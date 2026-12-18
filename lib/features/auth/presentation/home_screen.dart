@@ -32,6 +32,8 @@ import '../domain/user_profile.dart';
 
 enum _HomeMenuAction { refresh, settings, logout }
 
+enum _RecentFilter { all, unread, groups }
+
 /// The signed-in landing screen: a dashboard with live chat statistics,
 /// quick actions, recent conversations and the device's encryption status.
 class HomeScreen extends StatefulWidget {
@@ -81,6 +83,14 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _syncing = false;
   bool _notificationBannerDismissed = false;
   String? _conversationsError;
+  _RecentFilter _recentFilter = _RecentFilter.all;
+
+  // Refreshes are coalesced: only one inbox sync runs at a time. Overlapping
+  // syncs could process the same encrypted envelope twice, which can break a
+  // Signal ratchet session.
+  Future<void>? _refreshInFlight;
+  bool _refreshAgain = false;
+  bool _refreshAgainWithSync = false;
 
   /// True while a chat-related screen is open on top of the dashboard. Those
   /// screens own the realtime inbox channel, so the dashboard steps aside.
@@ -184,8 +194,33 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Future<void> _refreshConversations({bool sync = false}) async {
-    if (_childOpen) return;
+  Future<void> _refreshConversations({bool sync = false}) {
+    if (_childOpen) return Future<void>.value();
+
+    final inFlight = _refreshInFlight;
+    if (inFlight != null) {
+      // A refresh is already running: remember to run once more afterwards
+      // and let the caller wait for the current one.
+      _refreshAgain = true;
+      _refreshAgainWithSync = _refreshAgainWithSync || sync;
+      return inFlight;
+    }
+
+    final run = _runRefresh(sync: sync).whenComplete(() {
+      _refreshInFlight = null;
+      final again = _refreshAgain;
+      final againWithSync = _refreshAgainWithSync;
+      _refreshAgain = false;
+      _refreshAgainWithSync = false;
+      if (again && mounted && !_childOpen) {
+        unawaited(_refreshConversations(sync: againWithSync));
+      }
+    });
+    _refreshInFlight = run;
+    return run;
+  }
+
+  Future<void> _runRefresh({required bool sync}) async {
     if (mounted) setState(() => _syncing = true);
     try {
       if (sync) {
@@ -232,9 +267,18 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   List<ConversationSummary> get _recentConversations {
-    final sorted = List<ConversationSummary>.of(_conversations)
+    final filtered = _conversations.where((c) {
+      switch (_recentFilter) {
+        case _RecentFilter.all:
+          return true;
+        case _RecentFilter.unread:
+          return c.unreadCount > 0;
+        case _RecentFilter.groups:
+          return c.isGroup;
+      }
+    }).toList()
       ..sort((a, b) => b.sortTimestamp.compareTo(a.sortTimestamp));
-    return sorted.take(_recentChatLimit).toList();
+    return filtered.take(_recentChatLimit).toList();
   }
 
   bool _isPeerOnline(ConversationSummary c) =>
@@ -250,13 +294,18 @@ class _HomeScreenState extends State<HomeScreen> {
   /// it is open (those screens subscribe to the same channel) and restored,
   /// with a fresh refresh, when the user comes back to the dashboard.
   Future<void> _pushChatRoute(WidgetBuilder builder) async {
+    // Ignore a second tap while a chat screen is already opening or open.
+    if (_childOpen) return;
     _childOpen = true;
-    await _unsubscribeInbox();
-    if (!mounted) return;
-    await Navigator.of(context).push<void>(
-      MaterialPageRoute(builder: builder),
-    );
-    _childOpen = false;
+    try {
+      await _unsubscribeInbox();
+      if (!mounted) return;
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(builder: builder),
+      );
+    } finally {
+      _childOpen = false;
+    }
     if (!mounted) return;
     _subscribeInbox();
     unawaited(_refreshConversations(sync: true));
@@ -872,6 +921,19 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
         ),
       );
+    } else if (_conversations.isNotEmpty && recent.isEmpty) {
+      body = Padding(
+        padding: const EdgeInsets.all(24),
+        child: Text(
+          _recentFilter == _RecentFilter.unread
+              ? "You're all caught up. No unread chats."
+              : 'No group chats yet. Tap New Group to create one.',
+          textAlign: TextAlign.center,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+      );
     } else if (recent.isEmpty) {
       body = Padding(
         padding: const EdgeInsets.all(24),
@@ -943,6 +1005,27 @@ class _HomeScreenState extends State<HomeScreen> {
               ],
             ),
           ),
+          if (_conversations.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Wrap(
+                spacing: 8,
+                children: [
+                  for (final entry in const {
+                    _RecentFilter.all: 'All',
+                    _RecentFilter.unread: 'Unread',
+                    _RecentFilter.groups: 'Groups',
+                  }.entries)
+                    ChoiceChip(
+                      label: Text(entry.value),
+                      selected: _recentFilter == entry.key,
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (_) =>
+                          setState(() => _recentFilter = entry.key),
+                    ),
+                ],
+              ),
+            ),
           const Divider(height: 1),
           body,
         ],
