@@ -9,11 +9,15 @@ import '../../../core/supabase/supabase_client.dart';
 import '../../../core/theme/theme_controller.dart';
 import '../../chat/data/message_repository.dart';
 import '../../chat/data/outbox_sync_service.dart';
+import '../../chat/presentation/chat_screen.dart';
 import '../../conversations/data/conversation_repository.dart';
+import '../../conversations/domain/conversation_summary.dart';
 import '../../conversations/presentation/conversation_list_screen.dart';
+import '../../conversations/presentation/create_group_screen.dart';
 import '../../crypto/data/device_key_service.dart';
 import '../../crypto/data/key_verification_service.dart';
 import '../../crypto/domain/device_key_status.dart';
+import '../../dashboard/presentation/dashboard_widgets.dart';
 import '../../devices/presentation/devices_screen.dart';
 import '../../notifications/data/fcm_service.dart';
 import '../../presence/data/presence_repository.dart';
@@ -26,6 +30,10 @@ import '../../settings/presentation/settings_privacy_screen.dart';
 import '../data/auth_repository.dart';
 import '../domain/user_profile.dart';
 
+enum _HomeMenuAction { refresh, settings, logout }
+
+/// The signed-in landing screen: a dashboard with live chat statistics,
+/// quick actions, recent conversations and the device's encryption status.
 class HomeScreen extends StatefulWidget {
   const HomeScreen({
     super.key,
@@ -47,6 +55,8 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
+  static const int _recentChatLimit = 5;
+
   late final ProfileRepository _profileRepository;
   late final DeviceKeyService _deviceKeyService;
   late final ConversationRepository _conversationRepository;
@@ -56,10 +66,25 @@ class _HomeScreenState extends State<HomeScreen> {
   late final FcmService _fcmService;
   late final SafetyRepository _safetyRepository;
   StreamSubscription<PushWakeupEvent>? _pushSub;
+  StreamSubscription<Set<String>>? _presenceSub;
+  StreamSubscription<String>? _outboxFlushSub;
+  RealtimeChannel? _inboxChannel;
   PushRegistrationStatus _pushStatus = PushRegistrationStatus.notConfigured;
   late Future<UserProfile?> _profileFuture;
   late Future<DeviceKeyStatus> _deviceKeysFuture;
   bool _signingOut = false;
+
+  // Dashboard data.
+  List<ConversationSummary> _conversations = const [];
+  Set<String> _onlineUserIds = const {};
+  bool _conversationsLoading = true;
+  bool _syncing = false;
+  bool _notificationBannerDismissed = false;
+  String? _conversationsError;
+
+  /// True while a chat-related screen is open on top of the dashboard. Those
+  /// screens own the realtime inbox channel, so the dashboard steps aside.
+  bool _childOpen = false;
 
   @override
   void initState() {
@@ -83,6 +108,16 @@ class _HomeScreenState extends State<HomeScreen> {
       messageRepository: _messageRepository,
     );
     _safetyRepository = SafetyRepository(client);
+
+    _onlineUserIds = _presenceRepository.onlineUserIds;
+    _presenceSub = _presenceRepository.onlineUserIdsStream.listen((ids) {
+      if (mounted) {
+        setState(() => _onlineUserIds = ids);
+      }
+    });
+    _outboxFlushSub = _outboxSyncService.conversationFlushedStream.listen(
+      (_) => _refreshConversations(),
+    );
     _pushSub = _fcmService.wakeupStream.listen((event) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -94,6 +129,7 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ),
       );
+      _refreshConversations(sync: true);
     });
     _profileFuture = widget.authRepository.fetchOwnProfile();
     _deviceKeysFuture = _initKeysAndPush();
@@ -101,6 +137,9 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<DeviceKeyStatus> _initKeysAndPush() async {
     final status = await _deviceKeyService.ensureDeviceKeysRegistered();
+    // Keys are ready, so the inbox can be decrypted and the chat stats loaded.
+    _subscribeInbox();
+    unawaited(_refreshConversations(sync: true));
     final pushStatus = await _fcmService.initializeForDevice(status.deviceUuid);
     if (mounted) {
       setState(() => _pushStatus = pushStatus);
@@ -111,6 +150,13 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void dispose() {
     _pushSub?.cancel();
+    _presenceSub?.cancel();
+    _outboxFlushSub?.cancel();
+    final channel = _inboxChannel;
+    _inboxChannel = null;
+    if (channel != null) {
+      _messageRepository.unsubscribeChannel(channel);
+    }
     _fcmService.dispose();
     _outboxSyncService.stop();
     _outboxSyncService.dispose();
@@ -119,12 +165,101 @@ class _HomeScreenState extends State<HomeScreen> {
     super.dispose();
   }
 
+  // ---------------------------------------------------------------------------
+  // Data
+  // ---------------------------------------------------------------------------
+
+  void _subscribeInbox() {
+    if (_inboxChannel != null || _childOpen || !mounted) return;
+    _inboxChannel = _messageRepository.subscribeToInbox(
+      onIncomingEnvelope: () => _refreshConversations(sync: true),
+    );
+  }
+
+  Future<void> _unsubscribeInbox() async {
+    final channel = _inboxChannel;
+    _inboxChannel = null;
+    if (channel != null) {
+      await _messageRepository.unsubscribeChannel(channel);
+    }
+  }
+
+  Future<void> _refreshConversations({bool sync = false}) async {
+    if (_childOpen) return;
+    if (mounted) setState(() => _syncing = true);
+    try {
+      if (sync) {
+        try {
+          await _messageRepository.syncAllPendingInbox();
+        } catch (e) {
+          debugPrint('Dashboard: inbox sync failed: $e');
+        }
+      }
+      final list = await _conversationRepository.listConversations();
+      if (!mounted) return;
+      setState(() {
+        _conversations = list;
+        _conversationsLoading = false;
+        _conversationsError = null;
+      });
+    } catch (e) {
+      debugPrint('Dashboard: could not load conversations: $e');
+      if (!mounted) return;
+      setState(() {
+        _conversationsLoading = false;
+        _conversationsError =
+            "We couldn't load your chats. Check your connection and try again.";
+      });
+    } finally {
+      if (mounted) setState(() => _syncing = false);
+    }
+  }
+
   void _reloadAll() {
     setState(() {
       _profileFuture = widget.authRepository.fetchOwnProfile();
       _deviceKeysFuture = _initKeysAndPush();
     });
     _outboxSyncService.flushQueue(force: true);
+  }
+
+  Future<void> _pullToRefresh() async {
+    setState(() {
+      _profileFuture = widget.authRepository.fetchOwnProfile();
+    });
+    _outboxSyncService.flushQueue(force: true);
+    await _refreshConversations(sync: true);
+  }
+
+  List<ConversationSummary> get _recentConversations {
+    final sorted = List<ConversationSummary>.of(_conversations)
+      ..sort((a, b) => b.sortTimestamp.compareTo(a.sortTimestamp));
+    return sorted.take(_recentChatLimit).toList();
+  }
+
+  bool _isPeerOnline(ConversationSummary c) =>
+      !c.isGroup &&
+      c.peerProfile != null &&
+      _onlineUserIds.contains(c.peerProfile!.id);
+
+  // ---------------------------------------------------------------------------
+  // Navigation
+  // ---------------------------------------------------------------------------
+
+  /// Opens a chat-related screen. The realtime inbox channel is released while
+  /// it is open (those screens subscribe to the same channel) and restored,
+  /// with a fresh refresh, when the user comes back to the dashboard.
+  Future<void> _pushChatRoute(WidgetBuilder builder) async {
+    _childOpen = true;
+    await _unsubscribeInbox();
+    if (!mounted) return;
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(builder: builder),
+    );
+    _childOpen = false;
+    if (!mounted) return;
+    _subscribeInbox();
+    unawaited(_refreshConversations(sync: true));
   }
 
   Future<void> _openEditProfile(UserProfile profile) async {
@@ -147,28 +282,48 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _openUserSearch() {
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => UserSearchScreen(
-          profileRepository: _profileRepository,
-          conversationRepository: _conversationRepository,
-          messageRepository: _messageRepository,
-          presenceRepository: _presenceRepository,
-        ),
+    _pushChatRoute(
+      (_) => UserSearchScreen(
+        profileRepository: _profileRepository,
+        conversationRepository: _conversationRepository,
+        messageRepository: _messageRepository,
+        presenceRepository: _presenceRepository,
+      ),
+    );
+  }
+
+  void _openNewGroup() {
+    _pushChatRoute(
+      (_) => CreateGroupScreen(
+        conversationRepository: _conversationRepository,
+        profileRepository: _profileRepository,
+        messageRepository: _messageRepository,
+        presenceRepository: _presenceRepository,
       ),
     );
   }
 
   void _openChats() {
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => ConversationListScreen(
-          conversationRepository: _conversationRepository,
-          messageRepository: _messageRepository,
-          profileRepository: _profileRepository,
-          presenceRepository: _presenceRepository,
-          outboxSyncService: _outboxSyncService,
-        ),
+    _pushChatRoute(
+      (_) => ConversationListScreen(
+        conversationRepository: _conversationRepository,
+        messageRepository: _messageRepository,
+        profileRepository: _profileRepository,
+        presenceRepository: _presenceRepository,
+        outboxSyncService: _outboxSyncService,
+      ),
+    );
+  }
+
+  void _openConversation(ConversationSummary conversation) {
+    _pushChatRoute(
+      (_) => ChatScreen(
+        conversation: conversation,
+        messageRepository: _messageRepository,
+        profileRepository: _profileRepository,
+        conversationRepository: _conversationRepository,
+        presenceRepository: _presenceRepository,
+        outboxSyncService: _outboxSyncService,
       ),
     );
   }
@@ -197,6 +352,47 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  void _toggleTheme() {
+    final controller = widget.themeController;
+    if (controller == null) return;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    controller.setThemeMode(isDark ? ThemeMode.light : ThemeMode.dark);
+  }
+
+  Future<void> _confirmSignOut() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Log out?'),
+        content: const Text('You will need to sign in again to use Secure Chat.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Log out'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) {
+      await _signOut();
+    }
+  }
+
+  void _onMenuAction(_HomeMenuAction action) {
+    switch (action) {
+      case _HomeMenuAction.refresh:
+        _reloadAll();
+      case _HomeMenuAction.settings:
+        _openSettingsPrivacy();
+      case _HomeMenuAction.logout:
+        if (!_signingOut) _confirmSignOut();
+    }
+  }
+
   Future<void> _signOut() async {
     setState(() => _signingOut = true);
     try {
@@ -204,6 +400,7 @@ class _HomeScreenState extends State<HomeScreen> {
       await _presenceRepository.stop();
       await widget.authRepository.signOut();
     } on AppFailure catch (e) {
+      debugPrint('Dashboard: signOut failed: ${e.message}');
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(e.message)),
@@ -212,10 +409,20 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // UI
+  // ---------------------------------------------------------------------------
+
+  String _greeting() {
+    final hour = DateTime.now().hour;
+    if (hour < 12) return 'Good morning';
+    if (hour < 17) return 'Good afternoon';
+    return 'Good evening';
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final user = widget.session.user;
 
     return Scaffold(
       appBar: AppBar(
@@ -226,302 +433,651 @@ class _HomeScreenState extends State<HomeScreen> {
             onPressed: _openUserSearch,
             icon: const Icon(Icons.person_search_outlined),
           ),
-          IconButton(
-            tooltip: 'Settings & Privacy',
-            onPressed: _openSettingsPrivacy,
-            icon: const Icon(Icons.settings_outlined),
-          ),
-          IconButton(
-            tooltip: 'Refresh',
-            onPressed: _reloadAll,
-            icon: const Icon(Icons.refresh),
-          ),
-          TextButton.icon(
-            onPressed: _signingOut ? null : _signOut,
-            icon: const Icon(Icons.logout),
-            label: const Text('Log Out'),
+          if (widget.themeController != null)
+            IconButton(
+              tooltip: 'Switch light / dark theme',
+              onPressed: _toggleTheme,
+              icon: Icon(
+                theme.brightness == Brightness.dark
+                    ? Icons.light_mode_outlined
+                    : Icons.dark_mode_outlined,
+              ),
+            ),
+          PopupMenuButton<_HomeMenuAction>(
+            tooltip: 'More',
+            onSelected: _onMenuAction,
+            itemBuilder: (_) => const [
+              PopupMenuItem(
+                value: _HomeMenuAction.refresh,
+                child: ListTile(
+                  leading: Icon(Icons.refresh),
+                  title: Text('Refresh'),
+                  contentPadding: EdgeInsets.zero,
+                ),
+              ),
+              PopupMenuItem(
+                value: _HomeMenuAction.settings,
+                child: ListTile(
+                  leading: Icon(Icons.settings_outlined),
+                  title: Text('Settings & Privacy'),
+                  contentPadding: EdgeInsets.zero,
+                ),
+              ),
+              PopupMenuItem(
+                value: _HomeMenuAction.logout,
+                child: ListTile(
+                  leading: Icon(Icons.logout),
+                  title: Text('Log out'),
+                  contentPadding: EdgeInsets.zero,
+                ),
+              ),
+            ],
           ),
         ],
       ),
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: _openUserSearch,
+        icon: const Icon(Icons.chat_bubble_outline),
+        label: const Text('New Chat'),
+      ),
       body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(24),
+        child: RefreshIndicator(
+          onRefresh: _pullToRefresh,
+          child: Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 560),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
+              constraints: const BoxConstraints(maxWidth: 960),
+              child: ListView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
                 children: [
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: FutureBuilder<UserProfile?>(
-                        future: _profileFuture,
-                        builder: (context, snapshot) {
-                          if (snapshot.connectionState ==
-                              ConnectionState.waiting) {
-                            return const Center(
-                              child: Padding(
-                                padding: EdgeInsets.all(24),
-                                child: CircularProgressIndicator(),
-                              ),
-                            );
-                          }
-
-                          if (snapshot.hasError) {
-                            return Column(
-                              mainAxisSize: MainAxisSize.min,
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  'Connected to Supabase Auth, but profile load failed:',
-                                  style: theme.textTheme.titleMedium,
-                                ),
-                                const SizedBox(height: 8),
-                                Text(
-                                  '${snapshot.error}',
-                                  style:
-                                      TextStyle(color: theme.colorScheme.error),
-                                ),
-                                const SizedBox(height: 16),
-                                OutlinedButton(
-                                  onPressed: _reloadAll,
-                                  child: const Text('Retry'),
-                                ),
-                              ],
-                            );
-                          }
-
-                          final profile = snapshot.data;
-                          return Column(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                children: [
-                                  ProfileAvatar(
-                                    profileRepository: _profileRepository,
-                                    displayName: profile?.displayName ??
-                                        user.email ??
-                                        'User',
-                                    avatarPath: profile?.avatarUrl,
-                                    radius: 32,
-                                  ),
-                                  const SizedBox(width: 16),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          profile?.displayName ?? '—',
-                                          style: theme.textTheme.titleLarge,
-                                        ),
-                                        const SizedBox(height: 2),
-                                        Text(
-                                          profile != null
-                                              ? '@${profile.username}'
-                                              : '—',
-                                          style: theme.textTheme.bodyMedium
-                                              ?.copyWith(
-                                            color: theme.colorScheme.primary,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              if (profile != null &&
-                                  profile.bio.isNotEmpty) ...[
-                                const SizedBox(height: 14),
-                                Text(
-                                  profile.bio,
-                                  style: theme.textTheme.bodyMedium,
-                                ),
-                              ],
-                              const SizedBox(height: 16),
-                              const Divider(),
-                              const SizedBox(height: 12),
-                              _InfoRow(
-                                label: 'Email',
-                                value: user.email ?? '—',
-                              ),
-                              _InfoRow(
-                                label: 'Email Verified',
-                                value:
-                                    user.emailConfirmedAt != null ? 'Yes' : 'No',
-                              ),
-                              _InfoRow(
-                                label: 'User ID',
-                                value: user.id,
-                              ),
-                              const SizedBox(height: 20),
-                              Wrap(
-                                spacing: 12,
-                                runSpacing: 8,
-                                children: [
-                                  FilledButton.icon(
-                                    onPressed: _openChats,
-                                    icon: const Icon(Icons.chat_outlined),
-                                    label: const Text('Open Chats'),
-                                  ),
-                                  if (profile != null)
-                                    OutlinedButton.icon(
-                                      onPressed: () =>
-                                          _openEditProfile(profile),
-                                      icon: const Icon(Icons.edit_outlined),
-                                      label: const Text('Edit Profile'),
-                                    ),
-                                  OutlinedButton.icon(
-                                    onPressed: _openUserSearch,
-                                    icon: const Icon(Icons.search),
-                                    label: const Text('Search Users'),
-                                  ),
-                                  OutlinedButton.icon(
-                                    onPressed: _openSettingsPrivacy,
-                                    icon: const Icon(Icons.privacy_tip_outlined),
-                                    label: const Text('Settings & Privacy'),
-                                  ),
-                                ],
-                              ),
-                            ],
-                          );
-                        },
-                      ),
-                    ),
+                  // Thin progress bar that appears while chats are syncing.
+                  SizedBox(
+                    height: 3,
+                    child: _syncing
+                        ? const LinearProgressIndicator(minHeight: 3)
+                        : null,
                   ),
+                  const SizedBox(height: 13),
+                  _buildHeaderCard(theme),
+                  if (_pushStatus == PushRegistrationStatus.permissionDenied &&
+                      !_notificationBannerDismissed) ...[
+                    const SizedBox(height: 16),
+                    _buildNotificationBanner(theme),
+                  ],
                   const SizedBox(height: 16),
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: FutureBuilder<DeviceKeyStatus>(
-                        future: _deviceKeysFuture,
-                        builder: (context, snapshot) {
-                          if (snapshot.connectionState ==
-                              ConnectionState.waiting) {
-                            return const Row(
-                              children: [
-                                SizedBox(
-                                  width: 20,
-                                  height: 20,
-                                  child:
-                                      CircularProgressIndicator(strokeWidth: 2),
-                                ),
-                                SizedBox(width: 12),
-                                Expanded(
-                                  child: Text(
-                                    'Generating & verifying Signal Protocol keys on device...',
-                                  ),
-                                ),
-                              ],
-                            );
-                          }
-
-                          if (snapshot.hasError) {
-                            return Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  'Signal Device Key Setup Failed',
-                                  style: theme.textTheme.titleMedium?.copyWith(
-                                    color: theme.colorScheme.error,
-                                  ),
-                                ),
-                                const SizedBox(height: 8),
-                                Text('${snapshot.error}'),
-                                const SizedBox(height: 12),
-                                OutlinedButton(
-                                  onPressed: _reloadAll,
-                                  child: const Text('Retry Key Setup'),
-                                ),
-                              ],
-                            );
-                          }
-
-                          final status = snapshot.data!;
-                          return Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                children: [
-                                  const Icon(
-                                    Icons.enhanced_encryption_outlined,
-                                    color: Colors.green,
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Expanded(
-                                    child: Text(
-                                      status.newlyGenerated
-                                          ? 'Signal Keys Generated & Registered'
-                                          : 'Signal Device Keys Active',
-                                      style: theme.textTheme.titleMedium,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 12),
-                              _InfoRow(
-                                label: 'Device',
-                                value:
-                                    '${status.deviceName} (${status.platform})',
-                              ),
-                              _InfoRow(
-                                label: 'Signal ID',
-                                value:
-                                    '${status.signalDeviceId} (Reg #${status.registrationId})',
-                              ),
-                              _InfoRow(
-                                label: 'PreKeys Uploaded',
-                                value:
-                                    '${status.unconsumedPreKeyCount} unconsumed public prekeys',
-                              ),
-                              _InfoRow(
-                                label: 'Public Key',
-                                value: status.identityFingerprint,
-                              ),
-                              _InfoRow(
-                                label: 'Push Wake-up',
-                                value: switch (_pushStatus) {
-                                  PushRegistrationStatus.active =>
-                                    'Active (zero-plaintext FCM)',
-                                  PushRegistrationStatus.permissionDenied =>
-                                    'Notification permission denied',
-                                  PushRegistrationStatus.notConfigured =>
-                                    'Optional Firebase config not set in .env',
-                                  PushRegistrationStatus.unavailable =>
-                                    'Unavailable on this context',
-                                },
-                              ),
-                              const SizedBox(height: 12),
-                              Text(
-                                'Private identity, signed prekey, and one-time prekeys remain in device secure storage only.',
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  color: theme.colorScheme.onSurfaceVariant,
-                                ),
-                              ),
-                              const SizedBox(height: 12),
-                              OutlinedButton.icon(
-                                onPressed: () =>
-                                    _openDevices(status.deviceUuid),
-                                icon: const Icon(Icons.devices_outlined),
-                                label: const Text('Manage Devices'),
-                              ),
-                              if (kIsWeb || status.isWeb) ...[
-                                const SizedBox(height: 16),
-                                const WebStorageLimitsCard(),
-                              ],
-                            ],
-                          );
-                        },
-                      ),
-                    ),
-                  ),
+                  _buildStats(theme),
+                  if (_conversations.any(_isPeerOnline)) ...[
+                    const SizedBox(height: 16),
+                    _buildOnlineStrip(theme),
+                  ],
+                  const SizedBox(height: 16),
+                  _buildQuickActions(),
+                  const SizedBox(height: 16),
+                  _buildRecentChats(theme),
+                  const SizedBox(height: 16),
+                  _buildSecurityCard(theme),
                 ],
               ),
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildHeaderCard(ThemeData theme) {
+    final user = widget.session.user;
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: FutureBuilder<UserProfile?>(
+          future: _profileFuture,
+          builder: (context, snapshot) {
+            if (snapshot.connectionState == ConnectionState.waiting) {
+              return const Center(
+                child: Padding(
+                  padding: EdgeInsets.all(16),
+                  child: CircularProgressIndicator(),
+                ),
+              );
+            }
+
+            if (snapshot.hasError) {
+              debugPrint('Dashboard: profile load failed: ${snapshot.error}');
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    "We couldn't load your profile. Check your connection and try again.",
+                    style: theme.textTheme.titleMedium,
+                  ),
+                  const SizedBox(height: 16),
+                  OutlinedButton(
+                    onPressed: _reloadAll,
+                    child: const Text('Retry'),
+                  ),
+                ],
+              );
+            }
+
+            final profile = snapshot.data;
+            final name = profile?.displayName ?? user.email ?? 'there';
+            final needsProfileCompletion = profile != null &&
+                (profile.bio.isEmpty ||
+                    profile.avatarUrl == null ||
+                    profile.avatarUrl!.isEmpty);
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    ProfileAvatar(
+                      profileRepository: _profileRepository,
+                      displayName: profile?.displayName ?? user.email ?? 'User',
+                      avatarPath: profile?.avatarUrl,
+                      radius: 32,
+                    ),
+                    const SizedBox(width: 16),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${_greeting()},',
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                          Text(
+                            name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleLarge?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          if (profile != null)
+                            Text(
+                              '@${profile.username}',
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                color: theme.colorScheme.primary,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    if (profile != null)
+                      IconButton(
+                        tooltip: 'Edit profile',
+                        onPressed: () => _openEditProfile(profile),
+                        icon: const Icon(Icons.edit_outlined),
+                      ),
+                  ],
+                ),
+                if (profile != null && profile.bio.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Text(profile.bio, style: theme.textTheme.bodyMedium),
+                ],
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    const Chip(
+                      avatar: Icon(Icons.lock_outline, size: 16),
+                      label: Text('End-to-end encrypted'),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    Chip(
+                      avatar: Icon(
+                        user.emailConfirmedAt != null
+                            ? Icons.verified_outlined
+                            : Icons.mark_email_unread_outlined,
+                        size: 16,
+                      ),
+                      label: Text(
+                        user.emailConfirmedAt != null
+                            ? 'Email verified'
+                            : 'Email not verified',
+                      ),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    if (needsProfileCompletion)
+                      ActionChip(
+                        avatar: const Icon(Icons.edit_outlined, size: 16),
+                        label: const Text('Complete your profile'),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => _openEditProfile(profile),
+                      ),
+                  ],
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStats(ThemeData theme) {
+    final unread =
+        _conversations.fold<int>(0, (sum, c) => sum + c.unreadCount);
+    final groups = _conversations.where((c) => c.isGroup).length;
+    final direct = _conversations.length - groups;
+    final online = _conversations.where(_isPeerOnline).length;
+    String show(int value) => _conversationsLoading ? '–' : '$value';
+
+    return DashboardStatsGrid(
+      tiles: [
+        DashboardStatTile(
+          icon: Icons.mark_chat_unread_outlined,
+          value: show(unread),
+          label: 'Unread messages',
+          color: theme.colorScheme.primary,
+          onTap: _openChats,
+        ),
+        DashboardStatTile(
+          icon: Icons.person_outline,
+          value: show(direct),
+          label: 'Direct chats',
+          color: theme.colorScheme.secondary,
+          onTap: _openChats,
+        ),
+        DashboardStatTile(
+          icon: Icons.groups_outlined,
+          value: show(groups),
+          label: 'Groups',
+          color: theme.colorScheme.tertiary,
+          onTap: _openChats,
+        ),
+        DashboardStatTile(
+          icon: Icons.circle,
+          value: show(online),
+          label: 'Contacts online',
+          color: Colors.green,
+          onTap: _openChats,
+        ),
+      ],
+    );
+  }
+
+  Widget _buildNotificationBanner(ThemeData theme) {
+    return Card(
+      margin: EdgeInsets.zero,
+      color: theme.colorScheme.tertiaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+        child: Row(
+          children: [
+            Icon(
+              Icons.notifications_off_outlined,
+              color: theme.colorScheme.onTertiaryContainer,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                'Notifications are off, so you may miss new messages while '
+                'the app is closed. You can turn them on in your device or '
+                'browser settings.',
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: theme.colorScheme.onTertiaryContainer,
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Dismiss',
+              onPressed: () =>
+                  setState(() => _notificationBannerDismissed = true),
+              icon: Icon(
+                Icons.close,
+                color: theme.colorScheme.onTertiaryContainer,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildOnlineStrip(ThemeData theme) {
+    final online = _conversations.where(_isPeerOnline).toList();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(left: 4, bottom: 8),
+          child: Text(
+            'Online now',
+            style: theme.textTheme.titleSmall?.copyWith(
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ),
+        SizedBox(
+          height: 92,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            itemCount: online.length,
+            separatorBuilder: (_, _) => const SizedBox(width: 8),
+            itemBuilder: (context, index) {
+              final c = online[index];
+              return InkWell(
+                borderRadius: BorderRadius.circular(12),
+                onTap: () => _openConversation(c),
+                child: SizedBox(
+                  width: 72,
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Stack(
+                        children: [
+                          ProfileAvatar(
+                            profileRepository: _profileRepository,
+                            displayName: c.title,
+                            avatarPath: c.peerProfile?.avatarUrl,
+                            radius: 26,
+                          ),
+                          Positioned(
+                            right: 0,
+                            bottom: 0,
+                            child: Container(
+                              width: 14,
+                              height: 14,
+                              decoration: BoxDecoration(
+                                color: Colors.green,
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: theme.colorScheme.surface,
+                                  width: 2,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        c.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: theme.textTheme.labelMedium,
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildQuickActions() {
+    return Wrap(
+      spacing: 12,
+      runSpacing: 8,
+      children: [
+        FilledButton.icon(
+          onPressed: _openChats,
+          icon: const Icon(Icons.chat_outlined),
+          label: const Text('All Chats'),
+        ),
+        FilledButton.tonalIcon(
+          onPressed: _openUserSearch,
+          icon: const Icon(Icons.person_add_alt_outlined),
+          label: const Text('New Chat'),
+        ),
+        FilledButton.tonalIcon(
+          onPressed: _openNewGroup,
+          icon: const Icon(Icons.group_add_outlined),
+          label: const Text('New Group'),
+        ),
+        OutlinedButton.icon(
+          onPressed: _openSettingsPrivacy,
+          icon: const Icon(Icons.privacy_tip_outlined),
+          label: const Text('Settings & Privacy'),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildRecentChats(ThemeData theme) {
+    final recent = _recentConversations;
+
+    Widget body;
+    if (_conversationsLoading) {
+      body = const Padding(
+        padding: EdgeInsets.all(24),
+        child: Center(child: CircularProgressIndicator()),
+      );
+    } else if (_conversationsError != null) {
+      body = Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          children: [
+            Text(
+              _conversationsError!,
+              style: TextStyle(color: theme.colorScheme.error),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 12),
+            OutlinedButton(
+              onPressed: () => _refreshConversations(sync: true),
+              child: const Text('Retry'),
+            ),
+          ],
+        ),
+      );
+    } else if (recent.isEmpty) {
+      body = Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          children: [
+            Icon(
+              Icons.lock_outline,
+              size: 40,
+              color: theme.colorScheme.primary,
+            ),
+            const SizedBox(height: 12),
+            Text('No encrypted chats yet', style: theme.textTheme.titleMedium),
+            const SizedBox(height: 6),
+            Text(
+              'Search a user by @username to start an end-to-end encrypted conversation.',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 12),
+            FilledButton.tonalIcon(
+              onPressed: _openUserSearch,
+              icon: const Icon(Icons.search),
+              label: const Text('Find people'),
+            ),
+          ],
+        ),
+      );
+    } else {
+      body = Column(
+        children: [
+          for (var i = 0; i < recent.length; i++) ...[
+            if (i > 0) const Divider(height: 1),
+            DashboardRecentChatTile(
+              conversation: recent[i],
+              conversationRepository: _conversationRepository,
+              profileRepository: _profileRepository,
+              isPeerOnline: _isPeerOnline(recent[i]),
+              onTap: () => _openConversation(recent[i]),
+            ),
+          ],
+        ],
+      );
+    }
+
+    return Card(
+      margin: EdgeInsets.zero,
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 12, 12, 4),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Recent chats',
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                TextButton(
+                  onPressed: _openChats,
+                  child: const Text('View all'),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          body,
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSecurityCard(ThemeData theme) {
+    return Card(
+      margin: EdgeInsets.zero,
+      clipBehavior: Clip.antiAlias,
+      child: FutureBuilder<DeviceKeyStatus>(
+        future: _deviceKeysFuture,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState == ConnectionState.waiting) {
+            return const Padding(
+              padding: EdgeInsets.all(20),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      'Generating & verifying Signal Protocol keys on device...',
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }
+
+          if (snapshot.hasError) {
+            debugPrint(
+              'Dashboard: Signal key setup failed: ${snapshot.error}',
+            );
+            return Padding(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Signal Device Key Setup Failed',
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      color: theme.colorScheme.error,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    "We couldn't initialize your encryption keys on this device. Please try again.",
+                  ),
+                  const SizedBox(height: 12),
+                  OutlinedButton(
+                    onPressed: _reloadAll,
+                    child: const Text('Retry Key Setup'),
+                  ),
+                ],
+              ),
+            );
+          }
+
+          final status = snapshot.data!;
+          return ExpansionTile(
+            tilePadding: const EdgeInsets.symmetric(horizontal: 20),
+            childrenPadding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+            leading: const Icon(
+              Icons.enhanced_encryption_outlined,
+              color: Colors.green,
+            ),
+            title: Text(
+              status.newlyGenerated
+                  ? 'Signal Keys Generated & Registered'
+                  : 'Signal Device Keys Active',
+              style: theme.textTheme.titleMedium,
+            ),
+            subtitle: Text('${status.deviceName} (${status.platform})'),
+            expandedCrossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _InfoRow(
+                label: 'Device',
+                value: '${status.deviceName} (${status.platform})',
+              ),
+              _InfoRow(
+                label: 'Signal ID',
+                value:
+                    '${status.signalDeviceId} (Reg #${status.registrationId})',
+              ),
+              _InfoRow(
+                label: 'PreKeys Uploaded',
+                value: '${status.unconsumedPreKeyCount} unconsumed public prekeys',
+              ),
+              _InfoRow(
+                label: 'Public Key',
+                value: status.identityFingerprint,
+              ),
+              _InfoRow(
+                label: 'Push Wake-up',
+                value: switch (_pushStatus) {
+                  PushRegistrationStatus.active =>
+                    'Active (zero-plaintext FCM)',
+                  PushRegistrationStatus.permissionDenied =>
+                    'Notification permission denied',
+                  PushRegistrationStatus.notConfigured =>
+                    'Optional Firebase config not set in .env',
+                  PushRegistrationStatus.unavailable =>
+                    'Unavailable on this context',
+                },
+              ),
+              _InfoRow(
+                label: 'User ID',
+                value: widget.session.user.id,
+              ),
+              const SizedBox(height: 8),
+              Text(
+                'Private identity, signed prekey, and one-time prekeys remain in device secure storage only.',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                onPressed: () => _openDevices(status.deviceUuid),
+                icon: const Icon(Icons.devices_outlined),
+                label: const Text('Manage Devices'),
+              ),
+              if (kIsWeb || status.isWeb) ...[
+                const SizedBox(height: 16),
+                const WebStorageLimitsCard(),
+              ],
+            ],
+          );
+        },
       ),
     );
   }
