@@ -1,0 +1,7 @@
+project_id = "chat_app"
+
+[functions.get-turn-credentials]
+verify_jwt = false
+
+[functions.send-push]
+verify_jwt = false
